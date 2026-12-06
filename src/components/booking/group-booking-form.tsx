@@ -384,8 +384,8 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
             </div>
           </div>
 
-          <div className="grid md:grid-cols-3 gap-5">
-            <div className="space-y-2">
+          <div className="grid md:grid-cols-2 gap-5">
+            <div className="space-y-2 md:col-span-2">
               <Label>Branch</Label>
               <Select
                 value={branch}
@@ -415,11 +415,11 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
                   <Button
                     type="button"
                     variant="outline"
-                    className={cn("w-full justify-start text-left font-normal", !apptDate && "text-muted-foreground")}
+                    className={cn("w-full min-w-0 justify-start text-left font-normal", !apptDate && "text-muted-foreground")}
                     aria-invalid={!!errors.appointment_date}
                   >
-                    <CalendarIcon className="mr-2 h-4 w-4" />
-                    {apptDate ? format(apptDate, "PPP") : "Pick a date"}
+                    <CalendarIcon className="mr-2 h-4 w-4 shrink-0" />
+                    <span className="truncate">{apptDate ? format(apptDate, "EEE, d MMM yyyy") : "Pick a date"}</span>
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent className="w-auto p-0" align="start">
