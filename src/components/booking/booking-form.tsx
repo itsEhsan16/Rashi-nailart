@@ -35,6 +35,7 @@ import {
 import { PaySecureScreen } from "@/components/booking/pay-secure-screen";
 import { redirectToCheckout } from "@/lib/cashfree-checkout";
 import { BookingSteps } from "@/components/booking/booking-steps";
+import { GroupBookingForm, hasPendingGroup } from "@/components/booking/group-booking-form";
 import type { ServiceOption, BranchOption, StaffOption } from "@/lib/catalog";
 import { PAYING_HOLD_MINUTES, PENDING_HOLD_MINUTES } from "@/lib/salon-data";
 
@@ -79,7 +80,50 @@ type PendingPayment = {
 
 const PENDING_KEY = "rashi:pending-booking";
 
-export function BookingForm({ services, timeSlots, branches, staff, bookingFee }: Props) {
+type Mode = "single" | "group";
+
+/** "Just me / Group booking" switch shown at the top of both forms. */
+function ModeToggle({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => void }) {
+  return (
+    <div role="tablist" aria-label="Booking type" className="mb-6 inline-flex rounded-lg border border-border/60 bg-muted/40 p-1 text-sm">
+      {(["single", "group"] as const).map((m) => (
+        <button
+          key={m}
+          type="button"
+          role="tab"
+          aria-selected={mode === m}
+          onClick={() => onChange(m)}
+          className={cn(
+            "rounded-md px-4 py-1.5 font-medium transition-colors",
+            mode === m ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {m === "single" ? "Just me" : "Group booking"}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function BookingForm(props: Props) {
+  // Open straight into group mode when a group payment is waiting to be resumed.
+  const [mode, setMode] = useState<Mode>("single");
+  useEffect(() => {
+    if (hasPendingGroup()) setMode("group");
+  }, []);
+  const toggle = <ModeToggle mode={mode} onChange={setMode} />;
+  if (mode === "group") return <GroupBookingForm {...props} modeToggle={toggle} />;
+  return <SingleBookingForm {...props} modeToggle={toggle} />;
+}
+
+function SingleBookingForm({
+  services,
+  timeSlots,
+  branches,
+  staff,
+  bookingFee,
+  modeToggle,
+}: Props & { modeToggle: React.ReactNode }) {
   const {
     control,
     register,
@@ -383,6 +427,7 @@ export function BookingForm({ services, timeSlots, branches, staff, bookingFee }
     <div className="space-y-6">
       <BookingSteps current={0} />
       <Card className="rounded-xl p-6 md:p-10 shadow-elegant border-border/60">
+        {modeToggle}
         <div className="mb-6">
           <h3 className="font-display text-xl font-semibold">Your details</h3>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -628,8 +673,9 @@ export function BookingForm({ services, timeSlots, branches, staff, bookingFee }
               </p>
             )}
             <p className="text-xs text-muted-foreground">
-              One service per booking. To book another service, please make a separate appointment
-              (₹{bookingFee} booking fee applies to each).
+              One service per booking. Booking for friends too? Switch to{" "}
+              <span className="font-medium text-foreground">Group booking</span> above (₹{bookingFee} per
+              person).
             </p>
           </div>
         </div>

@@ -35,7 +35,21 @@ export type MembershipReceiptData = {
   expiresAt: string | null;
 };
 
-export type ReceiptData = BookingReceiptData | MembershipReceiptData;
+export type GroupReceiptData = {
+  kind: "group";
+  clientName: string;
+  phone: string;
+  branch: string;
+  date: string; // yyyy-MM-dd
+  timeSlot: string;
+  amount: number;
+  orderId: string;
+  cfPaymentId: string | null;
+  paymentMethod: string | null;
+  people: { name: string; service: string; staffName: string; unassigned: boolean }[];
+};
+
+export type ReceiptData = BookingReceiptData | MembershipReceiptData | GroupReceiptData;
 
 export function receiptFileName(data: ReceiptData): string {
   const safe = data.orderId.replace(/[^A-Za-z0-9_-]/g, "");
@@ -89,35 +103,65 @@ export function buildReceiptPdf(data: ReceiptData): jsPDF {
           ["Order ID", data.orderId],
           ["Payment ID", data.cfPaymentId ?? "—"],
         ]
-      : [
-          ["Status", "Confirmed"],
-          ["Plan", "1-Year Membership"],
-          ["Member", data.clientName],
-          ["Phone", data.phone],
-          ["Valid from", niceDate(data.startDate)],
-          ["Valid until", niceDate(data.expiresAt)],
-          ["Amount paid", `INR ${data.amount}`],
-          ["Payment method", (data.paymentMethod ?? "online").toUpperCase()],
-          ["Order ID", data.orderId],
-          ["Payment ID", data.cfPaymentId ?? "—"],
-        ];
+      : data.kind === "group"
+        ? [
+            ["Status", "Confirmed"],
+            ["Booked by", data.clientName],
+            ["Phone", data.phone],
+            ["Branch", data.branch],
+            ["Date", niceDate(data.date)],
+            ["Time", slotStartLabel(data.timeSlot)],
+            ["People", String(data.people.length)],
+            ...data.people.map(
+              (p): [string, string] => [
+                p.name,
+                `${p.service} — ${p.unassigned ? "artist arranged at studio" : p.staffName}`,
+              ],
+            ),
+            ["Amount paid", `INR ${data.amount} (${data.people.length} x INR ${Math.round(data.amount / Math.max(1, data.people.length))})`],
+            ["Payment method", (data.paymentMethod ?? "online").toUpperCase()],
+            ["Order ID", data.orderId],
+            ["Payment ID", data.cfPaymentId ?? "—"],
+          ]
+        : [
+            ["Status", "Confirmed"],
+            ["Plan", "1-Year Membership"],
+            ["Member", data.clientName],
+            ["Phone", data.phone],
+            ["Valid from", niceDate(data.startDate)],
+            ["Valid until", niceDate(data.expiresAt)],
+            ["Amount paid", `INR ${data.amount}`],
+            ["Payment method", (data.paymentMethod ?? "online").toUpperCase()],
+            ["Order ID", data.orderId],
+            ["Payment ID", data.cfPaymentId ?? "—"],
+          ];
 
   const labelX = left;
   const valueX = left + 120;
   const valueWidth = right - valueX;
+  const pageHeight = doc.internal.pageSize.getHeight();
   doc.setFontSize(11);
   for (const [label, value] of rows) {
+    if (y > pageHeight - 60) {
+      doc.addPage();
+      y = 54;
+    }
     doc.setFont("helvetica", "bold");
     doc.setTextColor(90);
-    doc.text(label, labelX, y);
+    const labelLines = doc.splitTextToSize(label, valueX - labelX - 8);
+    doc.text(labelLines, labelX, y);
     doc.setFont("helvetica", "normal");
     doc.setTextColor(0);
     const lines = doc.splitTextToSize(String(value), valueWidth);
     doc.text(lines, valueX, y);
-    y += 18 * lines.length;
+    y += 18 * Math.max(lines.length, labelLines.length);
   }
 
   y += 8;
+  if (y > pageHeight - 90) {
+    doc.addPage();
+    y = 54;
+  }
   doc.setDrawColor(210);
   doc.line(left, y, right, y);
   y += 22;
@@ -126,7 +170,7 @@ export function buildReceiptPdf(data: ReceiptData): jsPDF {
   doc.setFontSize(10);
   doc.setTextColor(120);
   const note =
-    data.kind === "booking"
+    data.kind !== "membership"
       ? "This confirms your booking fee. Please pay any remaining balance at the studio. Thank you!"
       : "Welcome to the Rashi membership — your member discount is redeemed in-store for a year. Thank you!";
   doc.text(doc.splitTextToSize(note, right - left), left, y);

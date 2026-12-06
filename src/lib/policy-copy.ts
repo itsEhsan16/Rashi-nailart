@@ -20,7 +20,7 @@ export const REFUND_SUMMARY =
 export const BOOKING_FEE_EXPLAINER =
   `The ₹${BOOKING_FEE} confirmation fee reserves your slot and reduces no-shows. It is ` +
   `deducted from your total — the balance for your service is settled at the studio ` +
-  `after your appointment.`;
+  `after your appointment. Group bookings pay ₹${BOOKING_FEE} per person.`;
 
 /**
  * The carve-out. "No refunds" governs a change of mind; it cannot govern money

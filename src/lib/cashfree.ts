@@ -16,7 +16,8 @@ import crypto from "node:crypto";
 
 const API_VERSION = process.env.CASHFREE_API_VERSION ?? "2025-01-01";
 
-export type OrderKind = "booking" | "membership";
+/** booking = one appointment, membership = a payments row, group = a payments row owning N appointments. */
+export type OrderKind = "booking" | "membership" | "group";
 
 /** Cashfree order lifecycle (see Get Order). PAID = at least one successful txn. */
 export type CashfreeOrderStatus =
@@ -192,12 +193,14 @@ export function synthEmail(phone: string): string {
   return `${digits}@nomail.rashinailart.in`;
 }
 
-const PREFIX: Record<OrderKind, string> = { booking: "bk", membership: "ms" };
+const PREFIX: Record<OrderKind, string> = { booking: "bk", membership: "ms", group: "gp" };
+const KIND_BY_PREFIX: Record<string, OrderKind> = { bk: "booking", ms: "membership", gp: "group" };
 
 /**
  * Build a Cashfree order_id that embeds the record uuid (≤45 chars, [A-Za-z0-9_-]):
  *   bk_<32-hex-uuid>_<rand>   for bookings
  *   ms_<32-hex-uuid>_<rand>   for memberships
+ *   gp_<32-hex-uuid>_<rand>   for group bookings (uuid = the parent payments row)
  * The embedded uuid makes the order↔record mapping stable across retries; a fresh
  * random suffix lets a customer retry with a new order for the same record.
  */
@@ -209,10 +212,11 @@ export function orderIdFor(kind: OrderKind, recordId: string): string {
 
 /** Recover {kind, recordId} from an order_id built by orderIdFor. null if unrecognized. */
 export function parseOrderId(orderId: string): { kind: OrderKind; recordId: string } | null {
-  const m = /^(bk|ms)_([0-9a-f]{32})_/.exec(orderId);
+  const m = /^(bk|ms|gp)_([0-9a-f]{32})_/.exec(orderId);
   if (!m) return null;
-  const kind: OrderKind = m[1] === "bk" ? "booking" : "membership";
+  const kind = KIND_BY_PREFIX[m[1]];
   const h = m[2];
   const recordId = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   return { kind, recordId };
 }
+

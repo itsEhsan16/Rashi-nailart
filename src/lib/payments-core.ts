@@ -139,3 +139,107 @@ export async function fulfillMembershipPayment(
   await admin.from("payments").update({ membership_id: memRow.id }).eq("id", pay.id);
   return memRow.id;
 }
+
+/** The parent `payments` row of a group booking (purpose 'booking', metadata.kind 'group'). */
+export type GroupPayment = {
+  id: string;
+  amount: number;
+  status: string;
+  client_name: string | null;
+  phone: string | null;
+  appointmentIds: string[];
+};
+
+/** Load a group's parent payment row, or null if it isn't one. */
+export async function loadGroupPayment(admin: Admin, paymentId: string): Promise<GroupPayment | null> {
+  const { data, error } = await admin
+    .from("payments")
+    .select("id, purpose, amount, status, client_name, phone, metadata")
+    .eq("id", paymentId)
+    .maybeSingle();
+  if (error) console.error("[loadGroupPayment] read failed:", error.message);
+  const row = data as
+    | {
+        id: string;
+        purpose: string;
+        amount: number;
+        status: string;
+        client_name: string | null;
+        phone: string | null;
+        metadata: { kind?: string; appointment_ids?: unknown } | null;
+      }
+    | null;
+  if (!row || row.purpose !== "booking" || row.metadata?.kind !== "group") return null;
+  const ids = Array.isArray(row.metadata.appointment_ids)
+    ? row.metadata.appointment_ids.filter((x): x is string => typeof x === "string")
+    : [];
+  return {
+    id: row.id,
+    amount: Number(row.amount),
+    status: row.status,
+    client_name: row.client_name,
+    phone: row.phone,
+    appointmentIds: ids,
+  };
+}
+
+/**
+ *   verified        → every appointment in the group is confirmed
+ *   partial         → money taken, but at least one appointment could not be
+ *                     confirmed (slot retaken after an expired hold, or cancelled)
+ *   missing         → no group payment row / no appointments
+ *   amount_mismatch → Cashfree reports a different amount than the group owes;
+ *                     nothing is confirmed and a human must look
+ */
+export type GroupSettleOutcome = "verified" | "partial" | "missing" | "amount_mismatch";
+
+/**
+ * Attach one successful Cashfree payment to every appointment of a group booking.
+ * Idempotent (each row goes through settleBookingPayment) and shared by the
+ * webhook and the return page, exactly like the single-booking path.
+ */
+export async function settleGroupPayment(
+  admin: Admin,
+  paymentId: string,
+  paid: { cfPaymentId: string | null; method: string | null; amount: number | null },
+): Promise<{ outcome: GroupSettleOutcome; group: GroupPayment | null }> {
+  const group = await loadGroupPayment(admin, paymentId);
+  if (!group || group.appointmentIds.length === 0) return { outcome: "missing", group };
+
+  // Cashfree amounts are rupees with paise; compare in paise.
+  if (paid.amount != null && Math.round(paid.amount * 100) !== Math.round(group.amount * 100)) {
+    console.error(
+      `[settleGroupPayment] amount mismatch payment=${paymentId} paid=${paid.amount} owed=${group.amount}`,
+    );
+    return { outcome: "amount_mismatch", group };
+  }
+
+  const outcomes = await Promise.all(
+    group.appointmentIds.map((id) =>
+      settleBookingPayment(admin, id, { cfPaymentId: paid.cfPaymentId, method: paid.method }),
+    ),
+  );
+
+  // The money is ours either way — record it on the parent row.
+  const at = new Date().toISOString();
+  const { error } = await admin
+    .from("payments")
+    .update({
+      status: "verified",
+      paid_at: at,
+      verified_at: at,
+      cf_payment_id: paid.cfPaymentId,
+      payment_method: paid.method,
+      rejection_reason: null,
+      updated_at: at,
+    })
+    .eq("id", paymentId)
+    .neq("status", "verified");
+  if (error) console.error("[settleGroupPayment] parent update failed:", error.message);
+
+  const allOk = outcomes.every((o) => o === "verified");
+  if (!allOk) {
+    console.error(`[settleGroupPayment] partial settle payment=${paymentId} outcomes=${outcomes.join(",")}`);
+  }
+  return { outcome: allOk ? "verified" : "partial", group };
+}

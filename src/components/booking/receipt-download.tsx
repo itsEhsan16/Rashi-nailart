@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { buildReceiptPdf, receiptFileName, type ReceiptData } from "@/lib/receipt";
 
 // Pending-payment resume state is no longer valid once payment is confirmed.
-const PENDING_KEYS = ["rashi:pending-booking", "rashi:pending-membership"];
+const PENDING_KEYS = ["rashi:pending-booking", "rashi:pending-group", "rashi:pending-membership"];
 
 /**
  * Auto-downloads the receipt once on mount and offers a manual re-download.

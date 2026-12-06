@@ -11,6 +11,7 @@ import {
   Scissors,
   Smartphone,
   Loader2,
+  Users,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -67,6 +68,11 @@ export function TaskCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="truncate font-medium">{row.client_name}</span>
+            {row.group_size && row.group_size > 1 ? (
+              <Badge variant="outline" className="gap-1 border-sky-500/40 text-sky-600">
+                <Users className="h-3 w-3" /> Group of {row.group_size}
+              </Badge>
+            ) : null}
             {isNow && !reassignedAway && (
               <Badge className="gap-1 bg-primary text-primary-foreground">
                 <Clock className="h-3 w-3" /> Now
