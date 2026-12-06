@@ -5,7 +5,14 @@ import { AlertTriangle, CheckCircle2, XCircle } from "lucide-react";
 
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { confirmBookingByOrder, type BookingConfirmResult } from "@/lib/actions/booking";
+import {
+  confirmBookingByOrder,
+  confirmGroupByOrder,
+  type BookingConfirmResult,
+  type GroupBookingReceipt,
+  type GroupConfirmResult,
+} from "@/lib/actions/booking";
+import { isGroupOrderId } from "@/lib/salon-data";
 import { BUSINESS, mailtoHref, telHref } from "@/lib/business";
 import { ReceiptDownload } from "@/components/booking/receipt-download";
 import { PendingAutoRefresh } from "@/components/booking/pending-auto-refresh";
@@ -25,14 +32,18 @@ export default async function BookingConfirmPage({
   searchParams: Promise<{ order_id?: string }>;
 }) {
   const { order_id } = await searchParams;
-  const result: BookingConfirmResult = order_id
-    ? await confirmBookingByOrder({ orderId: order_id })
-    : { status: "error", code: "invalid_reference" };
+  const result: BookingConfirmResult | GroupConfirmResult = !order_id
+    ? { status: "error", code: "invalid_reference" }
+    : isGroupOrderId(order_id)
+      ? await confirmGroupByOrder({ orderId: order_id })
+      : await confirmBookingByOrder({ orderId: order_id });
 
   return (
     <main className="min-h-screen bg-background px-4 py-16">
       <div className="mx-auto w-full max-w-lg">
-        {result.status === "confirmed" ? (
+        {result.status === "confirmed" && "group" in result ? (
+          <GroupConfirmed group={result.group} />
+        ) : result.status === "confirmed" && "booking" in result ? (
           <Card className="rounded-xl border-border/60 p-8 text-center shadow-elegant md:p-10">
             <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-emerald-500/15 text-emerald-600">
               <CheckCircle2 className="h-7 w-7" />
@@ -167,5 +178,79 @@ export default async function BookingConfirmPage({
         )}
       </div>
     </main>
+  );
+}
+
+function GroupConfirmed({ group }: { group: GroupBookingReceipt }) {
+  const atStudio = group.people.filter((p) => p.unassigned).length;
+  return (
+    <Card className="rounded-xl border-border/60 p-8 text-center shadow-elegant md:p-10">
+      <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-emerald-500/15 text-emerald-600">
+        <CheckCircle2 className="h-7 w-7" />
+      </div>
+      <h1 className="font-display text-2xl font-semibold">Your group is booked! ✨</h1>
+      <p className="mt-2 text-muted-foreground">
+        {group.people.length} people at {group.branch}
+      </p>
+      <p className="text-muted-foreground">
+        {niceDate(group.date)} · {slotStartLabel(group.timeSlot)}
+      </p>
+
+      <ul className="mx-auto mt-5 max-w-sm divide-y divide-border/60 rounded-lg border border-border/60 text-left text-sm">
+        {group.people.map((p) => (
+          <li key={p.name} className="px-4 py-2.5">
+            <p className="font-medium text-foreground">{p.name}</p>
+            <p className="text-muted-foreground">
+              {p.service} ·{" "}
+              {p.unassigned ? (
+                <span className="text-amber-700 dark:text-amber-400">artist arranged at the studio</span>
+              ) : (
+                <>with {p.staffName}</>
+              )}
+            </p>
+          </li>
+        ))}
+      </ul>
+
+      {atStudio > 0 && (
+        <div className="mx-auto mt-3 max-w-sm rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left text-sm text-amber-700 dark:text-amber-400">
+          <p className="font-medium">
+            {atStudio} {atStudio === 1 ? "person doesn't" : "people don't"} have an artist yet
+          </p>
+          <p className="mt-1">
+            We&apos;ll arrange an artist if one is available when you arrive — otherwise there may be
+            a short wait.
+          </p>
+        </div>
+      )}
+
+      <div className="mx-auto mt-3 max-w-sm rounded-lg border border-border/60 bg-muted/40 px-4 py-3 text-left text-sm text-muted-foreground">
+        <p className="font-medium text-foreground">Payment confirmed</p>
+        <p className="mt-1">
+          We&apos;ve received your ₹{group.amount} booking fee ({group.people.length} × ₹
+          {Math.round(group.amount / Math.max(1, group.people.length))}). Nothing more to pay online —
+          each person settles their balance at the studio.
+        </p>
+        <p className="mt-2 text-xs">
+          Order {group.orderId}
+          {group.cfPaymentId ? ` · Payment ${group.cfPaymentId}` : ""}
+        </p>
+      </div>
+
+      <div className="mx-auto mt-3 max-w-sm rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left text-sm text-amber-700 dark:text-amber-400">
+        <p className="font-medium">Please reach the studio on time</p>
+        <p className="mt-1">
+          There&apos;s no cancellation facility — once booked, your slots are confirmed and the
+          booking fee is non-refundable.
+        </p>
+      </div>
+
+      <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+        <ReceiptDownload data={{ kind: "group", ...group }} />
+        <Button asChild variant="ghost">
+          <Link href="/#book">Book another</Link>
+        </Button>
+      </div>
+    </Card>
   );
 }

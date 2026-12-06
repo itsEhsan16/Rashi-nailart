@@ -5,9 +5,11 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   BOOKING_FEE,
   HOLD_EXPIRED_REASON,
+  isPlaceholderArtist,
   PAYING_HOLD_MINUTES,
   PENDING_HOLD_MINUTES,
   SERVICES,
+  placeholderArtistName,
   SLOT_HOLDING_STATUSES,
 } from "@/lib/salon-data";
 import {
@@ -19,13 +21,15 @@ import {
   synthEmail,
 } from "@/lib/cashfree";
 import { notifyCustomer } from "@/lib/notify";
-import { settleBookingPayment } from "@/lib/payments-core";
+import { loadGroupPayment, settleBookingPayment, settleGroupPayment } from "@/lib/payments-core";
 import { isMissingTimeOffTable } from "@/lib/staff-time-off";
 import { isSlotCutoffBlocked, isSlotInPast } from "@/lib/utils";
 import {
   BRANCHES_TUPLE,
   createBookingInputSchema,
+  createGroupBookingInputSchema,
   type CreateBookingInput,
+  type CreateGroupBookingInput,
 } from "@/lib/validations/booking";
 
 type Admin = ReturnType<typeof createAdminClient>;
@@ -667,5 +671,443 @@ async function reclaimStaleHolds(admin: Admin, scope?: SlotScope) {
  */
 export async function sweepStalePendingHolds() {
   await reclaimStaleHolds(createAdminClient());
+  return { ok: true as const };
+}
+
+/* ────────────────────────────── Group booking ────────────────────────────── */
+
+const branchDateSchema = z.object({
+  branch: z.enum(BRANCHES_TUPLE),
+  appointment_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
+
+/**
+ * For a branch + date: which artists already hold each time slot
+ * (`taken[slot] = [artist names]`). The group form combines this with the
+ * catalog's weekly schedule + days off to show who is actually free per slot;
+ * createGroupBooking re-checks everything server-side.
+ */
+export async function getTakenArtistsForDate(
+  input: z.infer<typeof branchDateSchema>,
+): Promise<{ taken: Record<string, string[]> }> {
+  const parsed = branchDateSchema.safeParse(input);
+  if (!parsed.success) return { taken: {} };
+  const admin = createAdminClient();
+  await sweepStalePendingHolds();
+  const { data } = await admin
+    .from("appointments")
+    .select("staff_name, time_slot")
+    .eq("branch", parsed.data.branch)
+    .eq("appointment_date", parsed.data.appointment_date)
+    .in("payment_status", SLOT_HOLDING_STATUSES as unknown as string[]);
+  const taken: Record<string, string[]> = {};
+  for (const r of (data as { staff_name: string; time_slot: string }[] | null) ?? []) {
+    (taken[r.time_slot] ??= []).push(r.staff_name);
+  }
+  return { taken };
+}
+
+/** Short, human-readable group code derived from the parent payment id. */
+function groupCodeFor(paymentId: string): string {
+  return paymentId.replace(/-/g, "").slice(0, 4).toUpperCase();
+}
+
+/** Name shown for person `i` (0-based) of a group: the lead, then "<lead> (Guest n)". */
+function groupMemberName(leadName: string, i: number): string {
+  return i === 0 ? leadName : `${leadName} (Guest ${i + 1})`;
+}
+
+/**
+ * Hold N slots for a group booking, all as `pending_payment`, plus one parent
+ * `payments` row (purpose 'booking', metadata.kind 'group') that owns the single
+ * Cashfree order for N × BOOKING_FEE. Members with no artist get a unique
+ * placeholder artist (see placeholderArtistName) — the salon assigns someone on
+ * arrival. All N appointment rows go in one INSERT, so a slot conflict on any of
+ * them rejects the whole group and nothing is left half-held.
+ */
+export async function createGroupBooking(input: CreateGroupBookingInput) {
+  const parsed = createGroupBookingInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false as const, error: parsed.error.issues[0]?.message ?? "Invalid booking details" };
+  }
+  const d = parsed.data;
+  const admin = createAdminClient();
+
+  if (isSlotCutoffBlocked(d.appointment_date, d.time_slot)) {
+    return {
+      ok: false as const,
+      error: "That time isn't available for this date. Please choose an earlier slot or another date.",
+    };
+  }
+  if (isSlotInPast(d.appointment_date, d.time_slot)) {
+    return {
+      ok: false as const,
+      error: "That time has already passed. Please choose a later slot or another date.",
+    };
+  }
+
+  // Every named artist must be able to work this slot.
+  const named = d.members.map((m) => m.staff_name).filter((n): n is string => !!n);
+  const checks = await Promise.all(
+    named.map((n) => checkStaffAvailability(admin, d.branch, n, d.appointment_date, d.time_slot)),
+  );
+  const unavailable = named.find((_, i) => checks[i] !== "ok");
+  if (unavailable) {
+    return {
+      ok: false as const,
+      error: `${unavailable} isn't available at the selected time. Please pick another artist or "Any free artist".`,
+    };
+  }
+
+  // Authoritative prices, once per distinct service.
+  const serviceNames = Array.from(new Set(d.members.map((m) => m.service)));
+  const prices = new Map<string, number>();
+  for (const name of serviceNames) {
+    const svc = await resolveService(admin, name);
+    if (!svc) return { ok: false as const, error: `"${name}" is unavailable. Please pick another service.` };
+    prices.set(name, svc.price);
+  }
+
+  const { isMember } = await activeMember(admin, d.phone);
+
+  await Promise.all(
+    named.map((n) =>
+      reclaimStaleHolds(admin, {
+        branch: d.branch,
+        staff_name: n,
+        appointment_date: d.appointment_date,
+        time_slot: d.time_slot,
+      }),
+    ),
+  );
+
+  const size = d.members.length;
+  const amount = size * BOOKING_FEE;
+
+  // Parent payment row first — its id gives the group code for placeholders.
+  const { data: payData, error: payErr } = await admin
+    .from("payments")
+    .insert({
+      purpose: "booking",
+      amount,
+      currency: "INR",
+      status: "pending_payment",
+      client_name: d.client_name,
+      phone: d.phone,
+      metadata: { kind: "group", size, appointment_ids: [] },
+    })
+    .select("id")
+    .single();
+  if (payErr || !payData) {
+    console.error("[createGroupBooking] payment insert failed:", payErr?.message);
+    return { ok: false as const, error: "Could not start your group booking. Please try again." };
+  }
+  const paymentId = (payData as { id: string }).id;
+  const code = groupCodeFor(paymentId);
+
+  let placeholderNo = 0;
+  const rows = d.members.map((m, i) => ({
+    client_name: groupMemberName(d.client_name, i),
+    phone: d.phone,
+    branch: d.branch,
+    appointment_date: d.appointment_date,
+    time_slot: d.time_slot,
+    service: m.service,
+    price: prices.get(m.service) as number,
+    amount: BOOKING_FEE,
+    staff_name: m.staff_name ?? placeholderArtistName(code, ++placeholderNo),
+    special_requests: d.special_requests ?? null,
+    payment_status: "pending_payment",
+    is_member: i === 0 ? isMember : false,
+    discount_applied: 0,
+  }));
+
+  const { data: apptData, error: aErr } = await admin.from("appointments").insert(rows).select("id");
+  if (aErr || !apptData) {
+    await admin.from("payments").delete().eq("id", paymentId);
+    if ((aErr as { code?: string } | null)?.code === "23505") {
+      return {
+        ok: false as const,
+        error: "One of the chosen artists was just booked for this time. Please pick again.",
+      };
+    }
+    console.error("[createGroupBooking] appointments insert failed:", aErr?.message);
+    return { ok: false as const, error: "Could not hold your slots. Please try again." };
+  }
+  const appointmentIds = (apptData as { id: string }[]).map((r) => r.id);
+
+  const { error: metaErr } = await admin
+    .from("payments")
+    .update({ metadata: { kind: "group", size, appointment_ids: appointmentIds } })
+    .eq("id", paymentId);
+  if (metaErr) {
+    // Without the id list the payment could never be settled — undo everything.
+    console.error("[createGroupBooking] metadata update failed:", metaErr.message);
+    await admin.from("appointments").delete().in("id", appointmentIds);
+    await admin.from("payments").delete().eq("id", paymentId);
+    return { ok: false as const, error: "Could not start your group booking. Please try again." };
+  }
+
+  return {
+    ok: true as const,
+    paymentId,
+    appointmentIds,
+    amount,
+    isMember,
+    unassigned: placeholderNo,
+  };
+}
+
+/**
+ * Create the single Cashfree order for a held group. The unguessable payment id
+ * is the capability; the amount comes from the parent row (N × BOOKING_FEE, set
+ * server-side). Like createBookingOrder it stamps cashfree_order_id + a fresh
+ * created_at on every member row, moving them all onto the paying-hold window.
+ */
+export async function createGroupBookingOrder(input: { paymentId: string }) {
+  const parsed = z.object({ paymentId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return { ok: false as const, error: "Invalid booking reference." };
+  const admin = createAdminClient();
+
+  const group = await loadGroupPayment(admin, parsed.data.paymentId);
+  if (!group) return { ok: false as const, error: "Booking not found. Please start again." };
+  if (group.status !== "pending_payment") {
+    return { ok: false as const, error: "This booking is no longer awaiting payment." };
+  }
+  const { data: members } = await admin
+    .from("appointments")
+    .select("id, payment_status")
+    .in("id", group.appointmentIds);
+  const live = ((members as { id: string; payment_status: string }[] | null) ?? []).filter(
+    (m) => m.payment_status === "pending_payment",
+  );
+  if (live.length !== group.appointmentIds.length) {
+    return {
+      ok: false as const,
+      error: "Your hold on these slots expired. Please start the booking again.",
+    };
+  }
+
+  const orderId = orderIdFor("group", group.id);
+  const phone = group.phone ?? "";
+  try {
+    const order = await createOrder({
+      orderId,
+      amount: group.amount,
+      customer: {
+        id: group.id,
+        name: group.client_name ?? "Guest",
+        phone,
+        email: synthEmail(phone),
+      },
+      returnUrl: `${siteUrl()}/booking/confirm?order_id=${orderId}`,
+      notifyUrl: `${siteUrl()}/api/webhooks/cashfree`,
+    });
+    const heldFrom = new Date();
+    const [payUpd, apptUpd] = await Promise.all([
+      admin
+        .from("payments")
+        .update({ cashfree_order_id: orderId, updated_at: heldFrom.toISOString() })
+        .eq("id", group.id)
+        .eq("status", "pending_payment"),
+      admin
+        .from("appointments")
+        .update({ cashfree_order_id: orderId, created_at: heldFrom.toISOString() })
+        .in("id", group.appointmentIds)
+        .eq("payment_status", "pending_payment"),
+    ]);
+    if (payUpd.error) console.error("[createGroupBookingOrder] payment update failed:", payUpd.error.message);
+    if (apptUpd.error) console.error("[createGroupBookingOrder] hold update failed:", apptUpd.error.message);
+    return {
+      ok: true as const,
+      paymentSessionId: order.payment_session_id,
+      orderId,
+      holdExpiresAt: new Date(heldFrom.getTime() + PAYING_HOLD_MINUTES * 60 * 1000).toISOString(),
+    };
+  } catch (e) {
+    return {
+      ok: false as const,
+      error: e instanceof Error ? e.message : "Could not start payment. Please try again.",
+    };
+  }
+}
+
+/** One person on a confirmed group booking. */
+export type GroupReceiptPerson = {
+  name: string;
+  service: string;
+  staffName: string;
+  /** No artist was free at booking time — the salon assigns one on arrival. */
+  unassigned: boolean;
+};
+
+/** Everything the group confirmation page and receipt render. */
+export type GroupBookingReceipt = {
+  clientName: string;
+  phone: string;
+  branch: string;
+  date: string;
+  timeSlot: string;
+  amount: number; // ₹ total booking fee paid online (N × BOOKING_FEE)
+  orderId: string;
+  cfPaymentId: string | null;
+  paymentMethod: string | null;
+  people: GroupReceiptPerson[];
+};
+
+export type GroupConfirmResult =
+  | { status: "confirmed"; group: GroupBookingReceipt }
+  | { status: "pending" }
+  | { status: "failed"; reason?: string }
+  | { status: "needs_attention"; code: BookingConfirmCode; orderId: string; cfPaymentId: string | null }
+  | { status: "error"; code: BookingConfirmCode };
+
+/**
+ * Return-page reconcile for a group order. Same contract as
+ * confirmBookingByOrder — never trusts the redirect, idempotent, safe to call on
+ * every refresh alongside the webhook — but settles every member row and checks
+ * Cashfree's order amount against what the group owes.
+ */
+export async function confirmGroupByOrder(input: { orderId: string }): Promise<GroupConfirmResult> {
+  const orderId = String(input?.orderId ?? "");
+  const parsed = parseOrderId(orderId);
+  if (!parsed || parsed.kind !== "group") return { status: "error", code: "invalid_reference" };
+  const admin = createAdminClient();
+
+  let order;
+  try {
+    order = await getOrder(orderId);
+  } catch (e) {
+    console.error("[confirmGroupByOrder] getOrder failed:", e);
+    return { status: "error", code: "gateway_unreachable" };
+  }
+
+  if (order.order_status !== "PAID") {
+    if (order.order_status === "ACTIVE") {
+      const { error } = await admin
+        .from("appointments")
+        .update({ created_at: new Date().toISOString() })
+        .eq("cashfree_order_id", orderId)
+        .eq("payment_status", "pending_payment");
+      if (error) console.error("[confirmGroupByOrder] hold extend failed:", error.message);
+      return { status: "pending" };
+    }
+    return { status: "failed", reason: order.order_status };
+  }
+
+  const pay = await getSuccessfulPayment(orderId);
+  const cfPaymentId = pay?.cfPaymentId ?? null;
+  const { outcome, group } = await settleGroupPayment(admin, parsed.recordId, {
+    cfPaymentId,
+    method: pay?.method ?? null,
+    amount: order.order_amount ?? null,
+  });
+
+  if (outcome !== "verified" || !group) {
+    console.error(`[confirmGroupByOrder] paid but unsettled (${outcome}) order=${orderId}`);
+    const { error } = await admin.from("payment_events").insert({
+      event_type: outcome === "partial" ? "RETURN_CONFLICT" : "RETURN_ORPHAN",
+      order_id: orderId,
+      cf_payment_id: cfPaymentId,
+      kind: "group",
+      source: "return",
+      processed: false,
+      raw: { order_status: order.order_status, order_amount: order.order_amount, outcome },
+    });
+    if (error && (error as { code?: string }).code !== "23505") {
+      console.error("[confirmGroupByOrder] journal failed:", error.message);
+    }
+    return {
+      status: "needs_attention",
+      code: outcome === "partial" ? "slot_taken" : "orphaned_payment",
+      orderId,
+      cfPaymentId,
+    };
+  }
+
+  const { data } = await admin
+    .from("appointments")
+    .select(
+      "id, client_name, phone, branch, appointment_date, time_slot, service, staff_name, cf_payment_id, payment_method",
+    )
+    .in("id", group.appointmentIds);
+  type Row = {
+    id: string;
+    client_name: string;
+    phone: string;
+    branch: string;
+    appointment_date: string;
+    time_slot: string;
+    service: string;
+    staff_name: string;
+    cf_payment_id: string | null;
+    payment_method: string | null;
+  };
+  const byId = new Map(((data as Row[] | null) ?? []).map((r) => [r.id, r]));
+  const rows = group.appointmentIds.map((id) => byId.get(id)).filter((r): r is Row => !!r);
+  const lead = rows[0];
+  if (!lead) {
+    console.error(`[confirmGroupByOrder] receipt rows vanished order=${orderId}`);
+    return { status: "needs_attention", code: "orphaned_payment", orderId, cfPaymentId };
+  }
+
+  if (lead.cf_payment_id) {
+    await admin.from("payment_events").insert({
+      event_type: "RETURN_CONFIRM",
+      order_id: orderId,
+      cf_payment_id: lead.cf_payment_id,
+      kind: "group",
+      source: "return",
+      processed: true,
+      raw: { order_status: order.order_status },
+    });
+  }
+
+  await notifyCustomer({
+    phone: lead.phone,
+    message: `Hi ${group.client_name ?? lead.client_name}, your Rashi Nail Art Studio group booking for ${rows.length} people is confirmed. See you soon!`,
+  });
+
+  return {
+    status: "confirmed",
+    group: {
+      clientName: group.client_name ?? lead.client_name,
+      phone: lead.phone,
+      branch: lead.branch,
+      date: lead.appointment_date,
+      timeSlot: lead.time_slot,
+      amount: group.amount,
+      orderId,
+      cfPaymentId: lead.cf_payment_id,
+      paymentMethod: lead.payment_method,
+      people: rows.map((r) => ({
+        name: r.client_name,
+        service: r.service,
+        staffName: r.staff_name,
+        unassigned: isPlaceholderArtist(r.staff_name),
+      })),
+    },
+  };
+}
+
+/** Free a still-pending group hold immediately (the customer backed out of paying). */
+export async function cancelPendingGroup(input: { paymentId: string }) {
+  const parsed = z.object({ paymentId: z.string().uuid() }).safeParse(input);
+  if (!parsed.success) return { ok: false as const };
+  const admin = createAdminClient();
+  const group = await loadGroupPayment(admin, parsed.data.paymentId);
+  if (!group || group.status !== "pending_payment") return { ok: true as const };
+  if (group.appointmentIds.length) {
+    await admin
+      .from("appointments")
+      .delete()
+      .in("id", group.appointmentIds)
+      .eq("payment_status", "pending_payment");
+  }
+  await admin
+    .from("payments")
+    .update({ status: "rejected", rejection_reason: "Cancelled before payment", updated_at: new Date().toISOString() })
+    .eq("id", group.id)
+    .eq("status", "pending_payment");
   return { ok: true as const };
 }

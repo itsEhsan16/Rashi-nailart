@@ -42,6 +42,36 @@ export const MEMBERSHIP_PRICE = 100; // ₹100 / year
 export const BOOKING_FEE = 50; // ₹50 booking fee paid before confirmation
 
 /**
+ * Group booking: one contact books 2..GROUP_MAX_PEOPLE people into the same
+ * branch/date/slot and pays GROUP size × BOOKING_FEE in a single Cashfree order.
+ * Each person is their own appointments row; the rows share one
+ * cashfree_order_id starting with "gp_", which is how the panels recognise them.
+ */
+export const GROUP_MIN_PEOPLE = 2;
+export const GROUP_MAX_PEOPLE = 10;
+
+/**
+ * Group members for whom no artist was free get a placeholder artist name,
+ * "Unassigned · <CODE> #<n>", unique per group so uq_appointment_slot
+ * (branch, staff_name, date, slot) never collides. A manager swaps it for a real
+ * artist with Reassign when the guest arrives.
+ */
+export const UNASSIGNED_PREFIX = "Unassigned";
+
+export function placeholderArtistName(groupCode: string, n: number): string {
+  return `${UNASSIGNED_PREFIX} · ${groupCode} #${n}`;
+}
+
+export function isPlaceholderArtist(name: string | null | undefined): boolean {
+  return !!name && name.startsWith(`${UNASSIGNED_PREFIX} · `);
+}
+
+/** True for an order id that belongs to a group booking. */
+export function isGroupOrderId(orderId: string | null | undefined): boolean {
+  return !!orderId && orderId.startsWith("gp_");
+}
+
+/**
  * Cashfree booking lifecycle:
  *   pending_payment  → slot held, awaiting the customer's online payment
  *   verified         → payment confirmed (webhook / return-page reconcile),

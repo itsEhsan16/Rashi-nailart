@@ -4,6 +4,7 @@ import { parseOrderId, verifyWebhookSignature } from "@/lib/cashfree";
 import {
   fulfillMembershipPayment,
   settleBookingPayment,
+  settleGroupPayment,
   type MembershipPayment,
 } from "@/lib/payments-core";
 import { notifyCustomer } from "@/lib/notify";
@@ -119,6 +120,26 @@ export async function POST(req: NextRequest) {
               message: `Hi ${row.client_name}, your Rashi Nail Art Studio booking is confirmed. See you soon!`,
             });
           }
+        }
+      } else if (mapping.kind === "group") {
+        // One order, N appointments. Also checks the paid amount against what
+        // the group owes; a mismatch confirms nothing and stays in the queue.
+        const { outcome, group } = await settleGroupPayment(admin, mapping.recordId, {
+          cfPaymentId,
+          method,
+          amount: payment?.payment_amount ?? null,
+        });
+        settled = outcome === "verified";
+        if (!settled) {
+          failureReason = outcome;
+          console.error(
+            `[cashfree webhook] group paid but unsettled (${outcome}) order=${orderId} payment=${mapping.recordId}`,
+          );
+        } else if (group) {
+          await notifyCustomer({
+            phone: group.phone ?? "",
+            message: `Hi ${group.client_name ?? "there"}, your Rashi Nail Art Studio group booking for ${group.appointmentIds.length} people is confirmed. See you soon!`,
+          });
         }
       } else {
         await admin

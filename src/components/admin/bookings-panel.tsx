@@ -16,6 +16,7 @@ import {
   Scissors,
   CalendarOff,
   AlertTriangle,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -93,7 +94,22 @@ function ServiceSummary({ r }: { r: BookingRow }) {
 function StaffCell({ r }: { r: BookingRow }) {
   return (
     <>
-      {r.staff_name}
+      {r.is_unassigned ? (
+        <span
+          className="inline-flex items-center rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+          title={r.staff_name}
+        >
+          Unassigned — assign on arrival
+        </span>
+      ) : (
+        r.staff_name
+      )}
+      {r.group_size && r.group_size > 1 && (
+        <span className="mt-0.5 block text-[11px] font-medium text-sky-600 dark:text-sky-400">
+          <Users className="mr-1 inline h-3 w-3 align-[-2px]" />
+          Group · {r.group_index ?? 1} of {r.group_size}
+        </span>
+      )}
       {r.original_staff_name && (
         <span className="mt-0.5 block text-[11px] text-amber-600">
           reassigned from {r.original_staff_name}
@@ -239,8 +255,12 @@ export function BookingsPanel({ role }: { role: UserRole }) {
           </Button>
         )}
         {canManage && !r.completed && r.payment_status === "verified" && (
-          <Button size="sm" variant="outline" onClick={() => setReassignFor(r)}>
-            <UserCog className="mr-1 h-4 w-4" /> Reassign
+          <Button
+            size="sm"
+            variant={r.is_unassigned ? "default" : "outline"}
+            onClick={() => setReassignFor(r)}
+          >
+            <UserCog className="mr-1 h-4 w-4" /> {r.is_unassigned ? "Assign artist" : "Reassign"}
           </Button>
         )}
         {canManage && !r.completed && r.payment_status === "verified" && (

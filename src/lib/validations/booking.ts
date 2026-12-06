@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { BRANCHES } from "@/lib/salon-data";
+import { BRANCHES, GROUP_MAX_PEOPLE, GROUP_MIN_PEOPLE } from "@/lib/salon-data";
 
 /**
  * Server-side branch vocabulary. Re-exported from @/lib/salon-data rather than
@@ -45,3 +45,33 @@ export const createBookingInputSchema = z.object({
   special_requests: z.string().max(500).optional().nullable(),
 });
 export type CreateBookingInput = z.infer<typeof createBookingInputSchema>;
+
+/** One person in a group booking. staff_name null = "any free artist at the salon". */
+export const groupMemberSchema = z.object({
+  service: z.string().min(1, "Choose a service for every person").max(100),
+  staff_name: z.string().min(1).max(50).nullable(),
+});
+export type GroupMemberInput = z.infer<typeof groupMemberSchema>;
+
+/** Server action input for a group booking (date already formatted yyyy-MM-dd). */
+export const createGroupBookingInputSchema = z
+  .object({
+    client_name: z.string().trim().min(1).max(100),
+    phone: phoneSchema,
+    branch: z.enum(BRANCHES_TUPLE),
+    appointment_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date"),
+    time_slot: z.string().min(1).max(50),
+    special_requests: z.string().max(500).optional().nullable(),
+    members: z
+      .array(groupMemberSchema)
+      .min(GROUP_MIN_PEOPLE, `A group booking needs at least ${GROUP_MIN_PEOPLE} people`)
+      .max(GROUP_MAX_PEOPLE, `A group booking can have at most ${GROUP_MAX_PEOPLE} people`),
+  })
+  .refine(
+    (d) => {
+      const named = d.members.map((m) => m.staff_name?.toLowerCase()).filter(Boolean);
+      return new Set(named).size === named.length;
+    },
+    { message: "Each artist can only be picked for one person", path: ["members"] },
+  );
+export type CreateGroupBookingInput = z.infer<typeof createGroupBookingInputSchema>;
