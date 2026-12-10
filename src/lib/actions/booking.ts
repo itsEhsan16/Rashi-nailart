@@ -5,11 +5,9 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   BOOKING_FEE,
   HOLD_EXPIRED_REASON,
-  isPlaceholderArtist,
   PAYING_HOLD_MINUTES,
   PENDING_HOLD_MINUTES,
   SERVICES,
-  placeholderArtistName,
   SLOT_HOLDING_STATUSES,
 } from "@/lib/salon-data";
 import {
@@ -23,7 +21,7 @@ import {
 import { notifyCustomer } from "@/lib/notify";
 import { loadGroupPayment, settleBookingPayment, settleGroupPayment } from "@/lib/payments-core";
 import { isMissingTimeOffTable } from "@/lib/staff-time-off";
-import { isSlotCutoffBlocked, isSlotInPast } from "@/lib/utils";
+import { isSlotCutoffBlocked, isSlotInPast, slotStartMinutes } from "@/lib/utils";
 import {
   BRANCHES_TUPLE,
   createBookingInputSchema,
@@ -707,11 +705,6 @@ export async function getTakenArtistsForDate(
   return { taken };
 }
 
-/** Short, human-readable group code derived from the parent payment id. */
-function groupCodeFor(paymentId: string): string {
-  return paymentId.replace(/-/g, "").slice(0, 4).toUpperCase();
-}
-
 /** Name shown for person `i` (0-based) of a group: the lead, then "<lead> (Guest n)". */
 function groupMemberName(leadName: string, i: number): string {
   return i === 0 ? leadName : `${leadName} (Guest ${i + 1})`;
@@ -720,10 +713,11 @@ function groupMemberName(leadName: string, i: number): string {
 /**
  * Hold N slots for a group booking, all as `pending_payment`, plus one parent
  * `payments` row (purpose 'booking', metadata.kind 'group') that owns the single
- * Cashfree order for N × BOOKING_FEE. Members with no artist get a unique
- * placeholder artist (see placeholderArtistName) — the salon assigns someone on
- * arrival. All N appointment rows go in one INSERT, so a slot conflict on any of
- * them rejects the whole group and nothing is left half-held.
+ * Cashfree order for N × BOOKING_FEE. Every person has a real artist; people
+ * who didn't fit in the chosen slot carry a later session the same day (picked
+ * by the form as the next free artist). All N appointment rows go in one
+ * INSERT, so a slot conflict on any of them rejects the whole group and nothing
+ * is left half-held.
  */
 export async function createGroupBooking(input: CreateGroupBookingInput) {
   const parsed = createGroupBookingInputSchema.safeParse(input);
@@ -733,29 +727,39 @@ export async function createGroupBooking(input: CreateGroupBookingInput) {
   const d = parsed.data;
   const admin = createAdminClient();
 
-  if (isSlotCutoffBlocked(d.appointment_date, d.time_slot)) {
-    return {
-      ok: false as const,
-      error: "That time isn't available for this date. Please choose an earlier slot or another date.",
-    };
+  // Each person's own session must be bookable: not cut off, not passed, and
+  // their artist must work it. A later session only exists because nobody was
+  // free in the chosen one, so it can never be earlier than the chosen slot.
+  const sessions = Array.from(new Set(d.members.map((m) => m.time_slot)));
+  for (const t of sessions) {
+    if (isSlotCutoffBlocked(d.appointment_date, t)) {
+      return {
+        ok: false as const,
+        error: "That time isn't available for this date. Please choose an earlier slot or another date.",
+      };
+    }
+    if (isSlotInPast(d.appointment_date, t)) {
+      return {
+        ok: false as const,
+        error: "That time has already passed. Please choose a later slot or another date.",
+      };
+    }
   }
-  if (isSlotInPast(d.appointment_date, d.time_slot)) {
-    return {
-      ok: false as const,
-      error: "That time has already passed. Please choose a later slot or another date.",
-    };
+  const groupStart = slotStartMinutes(d.time_slot);
+  if (!sessions.includes(d.time_slot) || sessions.some((t) => slotStartMinutes(t) < groupStart)) {
+    return { ok: false as const, error: "Invalid booking details" };
   }
 
-  // Every named artist must be able to work this slot.
-  const named = d.members.map((m) => m.staff_name).filter((n): n is string => !!n);
   const checks = await Promise.all(
-    named.map((n) => checkStaffAvailability(admin, d.branch, n, d.appointment_date, d.time_slot)),
+    d.members.map((m) =>
+      checkStaffAvailability(admin, d.branch, m.staff_name, d.appointment_date, m.time_slot),
+    ),
   );
-  const unavailable = named.find((_, i) => checks[i] !== "ok");
+  const unavailable = d.members.find((_, i) => checks[i] !== "ok");
   if (unavailable) {
     return {
       ok: false as const,
-      error: `${unavailable} isn't available at the selected time. Please pick another artist or "Any free artist".`,
+      error: `${unavailable.staff_name} isn't available at that time any more. Please pick again.`,
     };
   }
 
@@ -771,12 +775,12 @@ export async function createGroupBooking(input: CreateGroupBookingInput) {
   const { isMember } = await activeMember(admin, d.phone);
 
   await Promise.all(
-    named.map((n) =>
+    d.members.map((m) =>
       reclaimStaleHolds(admin, {
         branch: d.branch,
-        staff_name: n,
+        staff_name: m.staff_name,
         appointment_date: d.appointment_date,
-        time_slot: d.time_slot,
+        time_slot: m.time_slot,
       }),
     ),
   );
@@ -784,7 +788,7 @@ export async function createGroupBooking(input: CreateGroupBookingInput) {
   const size = d.members.length;
   const amount = size * BOOKING_FEE;
 
-  // Parent payment row first — its id gives the group code for placeholders.
+  // Parent payment row first: it owns the single Cashfree order.
   const { data: payData, error: payErr } = await admin
     .from("payments")
     .insert({
@@ -803,19 +807,17 @@ export async function createGroupBooking(input: CreateGroupBookingInput) {
     return { ok: false as const, error: "Could not start your group booking. Please try again." };
   }
   const paymentId = (payData as { id: string }).id;
-  const code = groupCodeFor(paymentId);
 
-  let placeholderNo = 0;
   const rows = d.members.map((m, i) => ({
     client_name: groupMemberName(d.client_name, i),
     phone: d.phone,
     branch: d.branch,
     appointment_date: d.appointment_date,
-    time_slot: d.time_slot,
+    time_slot: m.time_slot,
     service: m.service,
     price: prices.get(m.service) as number,
     amount: BOOKING_FEE,
-    staff_name: m.staff_name ?? placeholderArtistName(code, ++placeholderNo),
+    staff_name: m.staff_name,
     special_requests: d.special_requests ?? null,
     payment_status: "pending_payment",
     is_member: i === 0 ? isMember : false,
@@ -854,7 +856,6 @@ export async function createGroupBooking(input: CreateGroupBookingInput) {
     appointmentIds,
     amount,
     isMember,
-    unassigned: placeholderNo,
   };
 }
 
@@ -937,8 +938,8 @@ export type GroupReceiptPerson = {
   name: string;
   service: string;
   staffName: string;
-  /** No artist was free at booking time — the salon assigns one on arrival. */
-  unassigned: boolean;
+  /** This person's session — later than the group's slot if nobody was free in it. */
+  timeSlot: string;
 };
 
 /** Everything the group confirmation page and receipt render. */
@@ -1084,7 +1085,7 @@ export async function confirmGroupByOrder(input: { orderId: string }): Promise<G
         name: r.client_name,
         service: r.service,
         staffName: r.staff_name,
-        unassigned: isPlaceholderArtist(r.staff_name),
+        timeSlot: r.time_slot,
       })),
     },
   };

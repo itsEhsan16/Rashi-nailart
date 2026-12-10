@@ -14,7 +14,6 @@ import {
   MAX_PROOF_BYTES,
   isAcceptedProofFile,
   isGroupOrderId,
-  isPlaceholderArtist,
   PAYMENT_MODE_VALUES,
   SLOT_HOLDING_STATUSES,
   SERVICES,
@@ -78,9 +77,6 @@ export type BookingRow = {
    *  (1 = the person who booked). Absent for ordinary single bookings. */
   group_size?: number;
   group_index?: number;
-  /** Group-booking placeholder artist — nobody was free at booking time, so the
-   *  studio must Reassign a real artist when the guest arrives. */
-  is_unassigned?: boolean;
 };
 
 const BOOKING_COLUMNS =
@@ -93,7 +89,7 @@ function groupIndexFromName(name: string): number {
 }
 
 /**
- * Tag group-booking rows with their group size/position and placeholder status.
+ * Tag group-booking rows with their group size and position.
  * Group rows share a "gp_" cashfree_order_id; sizes are counted across the whole
  * group (not just the filtered list) with one small query. The order id itself is
  * stripped from the rows returned to the browser.
@@ -115,7 +111,7 @@ async function withGroupInfo(admin: Admin, rows: (BookingRow & { cashfree_order_
     }
   }
   return rows.map(({ cashfree_order_id, ...b }) => {
-    const out: BookingRow = { ...b, is_unassigned: isPlaceholderArtist(b.staff_name) };
+    const out: BookingRow = { ...b };
     if (isGroupOrderId(cashfree_order_id)) {
       out.group_size = sizes.get(cashfree_order_id as string) ?? 1;
       out.group_index = groupIndexFromName(b.client_name);
@@ -545,13 +541,9 @@ export async function reassignBookingStaff(input: z.infer<typeof reassignInput>)
 
   // Preserve who the customer FIRST booked. Reassigning back to the original clears
   // the marker (no longer a reassignment).
-  // A group-booking placeholder ("Unassigned · …") was never a real artist, so
-  // assigning someone to it is a first assignment, not a reassignment.
   const trueOriginal = bk.original_staff_name ?? bk.staff_name;
   const original_staff_name =
-    isPlaceholderArtist(trueOriginal) || canonical.toLowerCase() === trueOriginal.toLowerCase()
-      ? null
-      : trueOriginal;
+    canonical.toLowerCase() === trueOriginal.toLowerCase() ? null : trueOriginal;
 
   const { error } = await admin
     .from("appointments")
@@ -991,7 +983,7 @@ function aggregateRevenue(
     // Keyed on branch + name: staff.name is unique per branch, not globally, so
     // keying on the bare name merged two different artists into one earnings row
     // (and produced a duplicate React key in StaffEarningsTable).
-    const staffName = isPlaceholderArtist(a.staff_name) ? "Unassigned" : a.staff_name?.trim() || "Unassigned";
+    const staffName = a.staff_name?.trim() || "Unassigned";
     const key = `${a.branch}|${staffName}`;
     const cur =
       byStaff.get(key) ??

@@ -46,10 +46,16 @@ export const createBookingInputSchema = z.object({
 });
 export type CreateBookingInput = z.infer<typeof createBookingInputSchema>;
 
-/** One person in a group booking. staff_name null = "any free artist at the salon". */
+/**
+ * One person in a group booking. Every person gets a real artist. `time_slot`
+ * is that person's own session: the group's chosen slot, or a later session the
+ * same day when no artist was free in the chosen one (the form fills that in
+ * with the next free artist).
+ */
 export const groupMemberSchema = z.object({
   service: z.string().min(1, "Choose a service for every person").max(100),
-  staff_name: z.string().min(1).max(50).nullable(),
+  staff_name: z.string().min(1, "Every person needs an artist").max(50),
+  time_slot: z.string().min(1).max(50),
 });
 export type GroupMemberInput = z.infer<typeof groupMemberSchema>;
 
@@ -60,6 +66,7 @@ export const createGroupBookingInputSchema = z
     phone: phoneSchema,
     branch: z.enum(BRANCHES_TUPLE),
     appointment_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date"),
+    /** The time the group asked for (the first person's session). */
     time_slot: z.string().min(1).max(50),
     special_requests: z.string().max(500).optional().nullable(),
     members: z
@@ -69,9 +76,9 @@ export const createGroupBookingInputSchema = z
   })
   .refine(
     (d) => {
-      const named = d.members.map((m) => m.staff_name?.toLowerCase()).filter(Boolean);
-      return new Set(named).size === named.length;
+      const keys = d.members.map((m) => `${m.staff_name.toLowerCase()}|${m.time_slot}`);
+      return new Set(keys).size === keys.length;
     },
-    { message: "Each artist can only be picked for one person", path: ["members"] },
+    { message: "An artist can only take one person per session", path: ["members"] },
   );
 export type CreateGroupBookingInput = z.infer<typeof createGroupBookingInputSchema>;
