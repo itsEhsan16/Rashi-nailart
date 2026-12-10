@@ -49,9 +49,16 @@ type Props = {
   modeToggle: React.ReactNode;
 };
 
-/** Member artist choice: "" = not chosen yet, ANY = "any free artist at the salon". */
-const ANY = "__any__";
-type Member = { service: string; staff: string };
+/**
+ * One person. `slot` is their session: the group's chosen time, or — for people
+ * beyond the artists free then — a later session with the next free artist.
+ * `staff` "" = not chosen yet.
+ */
+type Member = { service: string; staff: string; slot: string };
+
+/** A bookable (later session, artist) pair offered to people who don't fit the chosen time. */
+type LaterOption = { slot: string; name: string; photoUrl: string | null; storeNumber: string | null };
+const optionKey = (slot: string, name: string) => `${slot}|${name}`;
 
 type PendingGroup = {
   paymentId: string;
@@ -61,7 +68,7 @@ type PendingGroup = {
     date: string;
     slot: string;
     branch: string;
-    people: { label: string; service: string; staff: string | null }[];
+    people: { label: string; service: string; staff: string; slot: string }[];
   };
   createdAt: number;
   holdExpiresAt?: number;
@@ -95,7 +102,7 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
   const [slot, setSlot] = useState("");
   const [specialRequests, setSpecialRequests] = useState("");
   const [members, setMembers] = useState<Member[]>(() =>
-    Array.from({ length: GROUP_MIN_PEOPLE }, () => ({ service: "", staff: "" })),
+    Array.from({ length: GROUP_MIN_PEOPLE }, () => ({ service: "", staff: "", slot: "" })),
   );
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -206,31 +213,72 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
   const freeArtists = useMemo(() => (slot ? freeFor(slot) : []), [slot, freeFor]);
   const freeNames = useMemo(() => new Set(freeArtists.map((s) => s.name)), [freeArtists]);
 
-  // Drop artist choices that stopped being free (refresh, slot change), and once
-  // every free artist is spoken for, put the remaining people on "any free artist".
+  const people = members.length;
+  const total = people * bookingFee;
+  /** How many people fit in the chosen time; the rest go to later sessions. */
+  const mainCount = Math.min(people, freeArtists.length);
+  const laterCount = people - mainCount;
+
+  // Every (later session, free artist) pair the same day, earliest first.
+  const laterOptions = useMemo(() => {
+    if (!slot || !apptDateStr) return [] as LaterOption[];
+    const from = branchSlots.indexOf(slot);
+    const out: LaterOption[] = [];
+    for (const t of branchSlots.slice(from + 1)) {
+      if (isSlotInPast(apptDateStr, t) || slotCutoffLabel(apptDateStr, t)) continue;
+      for (const s of freeFor(t)) {
+        out.push({ slot: t, name: s.name, photoUrl: s.photoUrl, storeNumber: s.storeNumber });
+      }
+    }
+    return out;
+  }, [slot, apptDateStr, branchSlots, freeFor]);
+  const laterSig = laterOptions.map((o) => optionKey(o.slot, o.name)).join(";;");
+
+  // Keep every row consistent with live availability:
+  //  - rows that fit the chosen time drop an artist who stopped being free;
+  //  - the rest are booked with the next free artist in a later session,
+  //    keeping a customer's own later pick while it's still valid.
   useEffect(() => {
+    const laterKeys = laterSig ? laterSig.split(";;") : [];
     setMembers((prev) => {
       let changed = false;
-      const next = prev.map((m) =>
-        m.staff && m.staff !== ANY && !freeNames.has(m.staff) ? ((changed = true), { ...m, staff: "" }) : m,
-      );
-      const picked = new Set(next.filter((m) => m.staff && m.staff !== ANY).map((m) => m.staff));
-      const remaining = Array.from(freeNames).filter((n) => !picked.has(n)).length;
-      if (slot && remaining === 0) {
-        for (let i = 0; i < next.length; i++) {
-          if (!next[i].staff) {
-            next[i] = { ...next[i], staff: ANY };
-            changed = true;
-          }
+      const next = prev.map((m) => ({ ...m }));
+      const seenMain = new Set<string>();
+      for (let i = 0; i < Math.min(mainCount, next.length); i++) {
+        const m = next[i];
+        if (m.slot !== slot) {
+          m.slot = slot;
+          changed = true;
+        }
+        if (m.staff && (!freeNames.has(m.staff) || seenMain.has(m.staff))) {
+          m.staff = "";
+          changed = true;
+        }
+        if (m.staff) seenMain.add(m.staff);
+      }
+      const used = new Set<string>();
+      const needs: number[] = [];
+      for (let i = mainCount; i < next.length; i++) {
+        const k = optionKey(next[i].slot, next[i].staff);
+        if (next[i].staff && laterKeys.includes(k) && !used.has(k)) used.add(k);
+        else needs.push(i);
+      }
+      for (const i of needs) {
+        const k = laterKeys.find((x) => !used.has(x));
+        const [ns, nn] = k ? k.split("|") : ["", ""];
+        if (k) used.add(k);
+        if (next[i].slot !== ns || next[i].staff !== nn) {
+          next[i].slot = ns;
+          next[i].staff = nn;
+          changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [freeNames, slot, members.length]);
+  }, [slot, freeNames, mainCount, laterSig, people]);
 
-  const people = members.length;
-  const total = people * bookingFee;
-  const unassignedCount = Math.max(0, people - freeArtists.length);
+  /** People who couldn't be placed in any later session today. */
+  const unplaced = slot ? members.slice(mainCount).filter((m) => !m.staff).length : 0;
 
   function updateMember(i: number, patch: Partial<Member>) {
     setMembers((prev) => prev.map((m, j) => (j === i ? { ...m, ...patch } : m)));
@@ -246,7 +294,7 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
     if (!slot) e.time_slot = "Pick a time slot";
     members.forEach((m, i) => {
       if (!m.service) e[`m${i}.service`] = "Choose a service";
-      if (!m.staff) e[`m${i}.staff`] = "Choose an artist";
+      if (!m.staff || !m.slot) e[`m${i}.staff`] = "Choose an artist";
     });
     setErrors(e);
     return Object.keys(e).length === 0;
@@ -266,7 +314,8 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
         special_requests: specialRequests.trim() || null,
         members: members.map((m) => ({
           service: m.service,
-          staff_name: m.staff === ANY ? null : m.staff,
+          staff_name: m.staff,
+          time_slot: m.slot,
         })),
       });
       if (!res.ok) {
@@ -289,7 +338,8 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
           people: members.map((m, i) => ({
             label: personLabel(i),
             service: m.service,
-            staff: m.staff === ANY ? null : m.staff,
+            staff: m.staff,
+            slot: m.slot,
           })),
         },
       });
@@ -321,8 +371,7 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
   }
 
   if (pending) {
-    const assigned = pending.summary.people.filter((p) => p.staff).length;
-    const atSalon = pending.summary.people.length - assigned;
+    const later = pending.summary.people.filter((p) => p.slot && p.slot !== pending.summary.slot).length;
     return (
       <div className="space-y-6">
         <BookingSteps current={1} />
@@ -330,7 +379,7 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
           amount={pending.amount}
           forLabel={`booking fee (${pending.summary.people.length} × ₹${bookingFee})`}
           holdExpiresAt={pending.holdExpiresAt ?? pending.createdAt + PENDING_HOLD_MINUTES * 60 * 1000}
-          summaryLine={`Group of ${pending.summary.people.length} · ${pending.summary.date} · ${slotStartLabel(pending.summary.slot)} · ${assigned} artist${assigned === 1 ? "" : "s"}${atSalon ? ` + ${atSalon} at salon` : ""}`}
+          summaryLine={`Group of ${pending.summary.people.length} · ${pending.summary.date} · from ${slotStartLabel(pending.summary.slot)}${later ? ` · ${later} in a later session` : ""}`}
           onPay={payNow}
         />
         <button
@@ -353,7 +402,8 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
           <h3 className="font-display text-xl font-semibold">Group booking</h3>
           <p className="mt-1 text-sm text-muted-foreground">
             Book {GROUP_MIN_PEOPLE}–{GROUP_MAX_PEOPLE} people together. We only need one person&apos;s
-            details. Pick an artist and service for each person — ₹{bookingFee} booking fee per person.
+            details. Pick an artist and service for each person — if not enough artists are free at your
+            time, the rest are booked with the next free artist. ₹{bookingFee} booking fee per person.
           </p>
         </div>
 
@@ -500,60 +550,107 @@ export function GroupBookingForm({ services, timeSlots, branches, staff, booking
                   variant="outline"
                   aria-label="Add a person"
                   disabled={people >= GROUP_MAX_PEOPLE}
-                  onClick={() => setMembers((prev) => [...prev, { service: "", staff: "" }])}
+                  onClick={() => setMembers((prev) => [...prev, { service: "", staff: "", slot: "" }])}
                 >
                   <Plus className="h-4 w-4" />
                 </Button>
               </div>
             </div>
 
-            {slot && unassignedCount > 0 && (
+            {slot && laterCount > 0 && (
               <div className="flex gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
                 <Info className="mt-0.5 h-4 w-4 shrink-0" />
                 <p>
-                  {freeArtists.length === 0
-                    ? "No artist is free at this time. "
-                    : `Only ${freeArtists.length} artist${freeArtists.length === 1 ? " is" : "s are"} free at this time. `}
-                  For the other {unassignedCount} {unassignedCount === 1 ? "person" : "people"}, we&apos;ll
-                  arrange an artist if one is available when you visit the studio — otherwise they may
-                  have to wait a little.
+                  Only {freeArtists.length} artist{freeArtists.length === 1 ? " is" : "s are"} free at{" "}
+                  {slotStartLabel(slot)}. We&apos;ve booked the other {laterCount}{" "}
+                  {laterCount === 1 ? "person" : "people"} with the next free artist after that session —
+                  see the times below. You can change who they get.
                 </p>
               </div>
+            )}
+            {unplaced > 0 && (
+              <p className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                There aren&apos;t enough free artists later on this date for {unplaced === 1 ? "1 person" : `${unplaced} people`}.
+                Please pick an earlier time, another date, or fewer people.
+              </p>
             )}
 
             <div className="space-y-3">
               {members.map((m, i) => {
+                const isLater = i >= mainCount && !!slot;
                 const pickedElsewhere = new Set(
-                  members.filter((_, j) => j !== i).map((x) => x.staff).filter((s) => s && s !== ANY),
+                  members.filter((_, j) => j !== i && j < mainCount).map((x) => x.staff).filter(Boolean),
+                );
+                const usedLater = new Set(
+                  members
+                    .filter((_, j) => j !== i && j >= mainCount)
+                    .map((x) => optionKey(x.slot, x.staff)),
                 );
                 return (
-                  <div key={i} className="grid gap-3 rounded-lg border border-border/60 p-3 md:grid-cols-[90px_1fr_1fr] md:items-start">
-                    <p className="pt-2 text-sm font-medium">{personLabel(i)}</p>
+                  <div key={i} className="grid gap-3 rounded-lg border border-border/60 p-3 md:grid-cols-[110px_1fr_1fr] md:items-start">
+                    <div className="pt-2">
+                      <p className="text-sm font-medium">{personLabel(i)}</p>
+                      {isLater && m.slot && (
+                        <p className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                          {slotStartLabel(m.slot)} · next free
+                        </p>
+                      )}
+                    </div>
                     <div className="space-y-1">
-                      <Select
-                        value={m.staff}
-                        onValueChange={(v) => updateMember(i, { staff: v })}
-                        disabled={!slot}
-                      >
-                        <SelectTrigger aria-invalid={!!errors[`m${i}.staff`]}>
-                          <SelectValue placeholder={slot ? "Choose artist" : "Pick a time first"} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {freeArtists.map((s) => (
-                            <SelectItem
-                              key={s.name}
-                              value={s.name}
-                              disabled={pickedElsewhere.has(s.name)}
-                              icon={<StaffAvatar name={s.name} photoUrl={s.photoUrl} className="mr-2 h-9 w-9" />}
-                            >
-                              {s.name}
-                              {s.storeNumber && <span className="ml-2 text-muted-foreground">· Studio {s.storeNumber}</span>}
-                              {pickedElsewhere.has(s.name) && <span className="ml-2 text-muted-foreground">· picked</span>}
-                            </SelectItem>
-                          ))}
-                          <SelectItem value={ANY}>Any free artist at the studio</SelectItem>
-                        </SelectContent>
-                      </Select>
+                      {isLater ? (
+                        <Select
+                          value={m.staff ? optionKey(m.slot, m.staff) : ""}
+                          onValueChange={(v) => {
+                            const [ns, nn] = v.split("|");
+                            updateMember(i, { slot: ns, staff: nn });
+                          }}
+                          disabled={laterOptions.length === 0}
+                        >
+                          <SelectTrigger aria-invalid={!!errors[`m${i}.staff`]}>
+                            <SelectValue placeholder="No artist free later today" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {laterOptions.map((o) => {
+                              const k = optionKey(o.slot, o.name);
+                              return (
+                                <SelectItem
+                                  key={k}
+                                  value={k}
+                                  disabled={usedLater.has(k)}
+                                  icon={<StaffAvatar name={o.name} photoUrl={o.photoUrl} className="mr-2 h-9 w-9" />}
+                                >
+                                  {slotStartLabel(o.slot)} · {o.name}
+                                  {usedLater.has(k) && <span className="ml-2 text-muted-foreground">· picked</span>}
+                                </SelectItem>
+                              );
+                            })}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Select
+                          value={m.staff}
+                          onValueChange={(v) => updateMember(i, { staff: v, slot })}
+                          disabled={!slot}
+                        >
+                          <SelectTrigger aria-invalid={!!errors[`m${i}.staff`]}>
+                            <SelectValue placeholder={slot ? "Choose artist" : "Pick a time first"} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {freeArtists.map((s) => (
+                              <SelectItem
+                                key={s.name}
+                                value={s.name}
+                                disabled={pickedElsewhere.has(s.name)}
+                                icon={<StaffAvatar name={s.name} photoUrl={s.photoUrl} className="mr-2 h-9 w-9" />}
+                              >
+                                {s.name}
+                                {s.storeNumber && <span className="ml-2 text-muted-foreground">· Studio {s.storeNumber}</span>}
+                                {pickedElsewhere.has(s.name) && <span className="ml-2 text-muted-foreground">· picked</span>}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      )}
                       {errors[`m${i}.staff`] && (
                         <p className="text-xs text-destructive">{errors[`m${i}.staff`]}</p>
                       )}

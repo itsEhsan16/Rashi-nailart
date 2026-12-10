@@ -182,7 +182,7 @@ export default async function BookingConfirmPage({
 }
 
 function GroupConfirmed({ group }: { group: GroupBookingReceipt }) {
-  const atStudio = group.people.filter((p) => p.unassigned).length;
+  const later = group.people.filter((p) => p.timeSlot !== group.timeSlot).length;
   return (
     <Card className="rounded-xl border-border/60 p-8 text-center shadow-elegant md:p-10">
       <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-emerald-500/15 text-emerald-600">
@@ -193,33 +193,39 @@ function GroupConfirmed({ group }: { group: GroupBookingReceipt }) {
         {group.people.length} people at {group.branch}
       </p>
       <p className="text-muted-foreground">
-        {niceDate(group.date)} · {slotStartLabel(group.timeSlot)}
+        {niceDate(group.date)} · from {slotStartLabel(group.timeSlot)}
       </p>
 
       <ul className="mx-auto mt-5 max-w-sm divide-y divide-border/60 rounded-lg border border-border/60 text-left text-sm">
         {group.people.map((p) => (
           <li key={p.name} className="px-4 py-2.5">
-            <p className="font-medium text-foreground">{p.name}</p>
+            <p className="flex items-baseline justify-between gap-3">
+              <span className="font-medium text-foreground">{p.name}</span>
+              <span
+                className={
+                  p.timeSlot !== group.timeSlot
+                    ? "text-xs font-medium text-amber-700 dark:text-amber-400"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                {slotStartLabel(p.timeSlot)}
+              </span>
+            </p>
             <p className="text-muted-foreground">
-              {p.service} ·{" "}
-              {p.unassigned ? (
-                <span className="text-amber-700 dark:text-amber-400">artist arranged at the studio</span>
-              ) : (
-                <>with {p.staffName}</>
-              )}
+              {p.service} · with {p.staffName}
             </p>
           </li>
         ))}
       </ul>
 
-      {atStudio > 0 && (
+      {later > 0 && (
         <div className="mx-auto mt-3 max-w-sm rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left text-sm text-amber-700 dark:text-amber-400">
           <p className="font-medium">
-            {atStudio} {atStudio === 1 ? "person doesn't" : "people don't"} have an artist yet
+            {later} {later === 1 ? "person is" : "people are"} in a later session
           </p>
           <p className="mt-1">
-            We&apos;ll arrange an artist if one is available when you arrive — otherwise there may be
-            a short wait.
+            Not enough artists were free at {slotStartLabel(group.timeSlot)}, so they&apos;re booked
+            with the next free artist at the time shown above.
           </p>
         </div>
       )}

@@ -46,7 +46,7 @@ export type GroupReceiptData = {
   orderId: string;
   cfPaymentId: string | null;
   paymentMethod: string | null;
-  people: { name: string; service: string; staffName: string; unassigned: boolean }[];
+  people: { name: string; service: string; staffName: string; timeSlot: string }[];
 };
 
 export type ReceiptData = BookingReceiptData | MembershipReceiptData | GroupReceiptData;
@@ -115,7 +115,7 @@ export function buildReceiptPdf(data: ReceiptData): jsPDF {
             ...data.people.map(
               (p): [string, string] => [
                 p.name,
-                `${p.service} — ${p.unassigned ? "artist arranged at studio" : p.staffName}`,
+                `${p.service} — ${p.staffName}, ${slotStartLabel(p.timeSlot)}`,
               ],
             ),
             ["Amount paid", `INR ${data.amount} (${data.people.length} x INR ${Math.round(data.amount / Math.max(1, data.people.length))})`],
